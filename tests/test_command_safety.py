@@ -25,7 +25,7 @@ def run(command: str, workspace: Path, *, shell: PermissionMode = PermissionMode
 
 def test_shell_pipeline_is_explicitly_permission_gated(tmp_path: Path) -> None:
     if os.name == "nt":
-        command = f'\"{sys.executable}\" -c \"print(\\'ok\\')\" | findstr ok'
+        command = f'\"{sys.executable}\" -c \"print(\'ok\')\" | findstr ok'
     else:
         command = f"{shlex.quote(sys.executable)} -c \"print('ok')\" | grep ok"
     assert run(command, tmp_path).status == VerificationStatus.PASS
@@ -69,7 +69,7 @@ def test_timeout_kills_descendant_processes(tmp_path: Path) -> None:
 
 
 def test_invalid_command_quoting_is_input_failure(tmp_path: Path) -> None:
-    result = run("'unterminated", tmp_path)
+    result = run('"unterminated', tmp_path)
     assert result.status == VerificationStatus.FAIL
     assert result.failure_category == FailureCategory.INPUT
 
