@@ -1,10 +1,10 @@
 import os
 import shlex
 import shutil
-
-# Verifier commands are task-declared, bounded, and permission-gated.
+import signal
 import subprocess  # nosec B404
 from pathlib import Path
+from typing import Any
 
 from agentbridge.domain.artifact import Artifact
 from agentbridge.domain.enums import FailureCategory, PermissionMode, VerificationStatus
@@ -16,13 +16,7 @@ SHELL_MARKERS = ("|", "&&", "||", ">", "<", ";", "\n")
 
 
 def split_verification_argv(text: str, *, windows: bool) -> list[str]:
-    """Split a trusted acceptance command without leaving quote marks in argv.
-
-    Unlike POSIX shlex, non-POSIX shlex preserves enclosing double quotes.
-    Passing them through subprocess(list, shell=False) makes pytest receive
-    a literal quoted Windows path and report exit code 4 (usage error).
-    Only whole-argument enclosing quotes are removed; no shell is involved.
-    """
+    """Split a trusted acceptance command without leaving quote marks in argv."""
     args = shlex.split(text, posix=not windows)
     if windows:
         return [
@@ -32,6 +26,44 @@ def split_verification_argv(text: str, *, windows: bool) -> list[str]:
             for item in args
         ]
     return args
+
+
+def _terminate_process_tree(process: subprocess.Popen[str]) -> None:
+    """Terminate the verifier and descendants started in its private process group."""
+    if os.name == "posix":
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+        try:
+            process.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            pass
+        # The parent may exit on SIGTERM while a child ignores it. Escalate
+        # against the whole original process group, not only the parent PID.
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        if process.poll() is None:
+            process.wait()
+        return
+
+    taskkill = shutil.which("taskkill")
+    if taskkill is not None:
+        try:
+            subprocess.run(
+                [taskkill, "/PID", str(process.pid), "/T", "/F"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=5,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    if process.poll() is None:
+        process.kill()
+    process.wait()
 
 
 class CommandVerifier(Verifier):
@@ -59,7 +91,7 @@ class CommandVerifier(Verifier):
         permissions: Permissions,
     ) -> VerificationResult:
         del artifacts
-        if item.command is None:
+        if item.command is None or not item.command.strip():
             return VerificationResult(
                 check_id=item.id,
                 status=VerificationStatus.FAIL,
@@ -90,6 +122,8 @@ class CommandVerifier(Verifier):
                     command = [shutil.which("sh") or "/bin/sh", "-c", item.command]
             else:
                 command = split_verification_argv(item.command, windows=os.name == "nt")
+                if not command:
+                    raise ValueError("command resolved to an empty argument list")
         except ValueError as exc:
             return VerificationResult(
                 check_id=item.id,
@@ -98,37 +132,38 @@ class CommandVerifier(Verifier):
                 failure_category=FailureCategory.INPUT,
                 detail=f"Invalid command syntax: {exc}",
             )
+
+        popen_options: dict[str, Any] = {}
+        if os.name == "posix":
+            popen_options["start_new_session"] = True
+        elif hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP"):
+            popen_options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
         try:
-            # argv is explicit; any shell syntax has passed the permission gate above.
-            result = subprocess.run(  # nosec B603
+            process = subprocess.Popen(  # nosec B603
                 command,
                 shell=False,
                 cwd=workspace,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                check=False,
-                timeout=self.timeout_seconds,
+                encoding="utf-8",
+                errors="replace",
+                **popen_options,
             )
-        except subprocess.TimeoutExpired as exc:
-            stdout = (
-                exc.stdout.decode(errors="replace")
-                if isinstance(exc.stdout, bytes)
-                else exc.stdout
-            )
-            stderr = (
-                exc.stderr.decode(errors="replace")
-                if isinstance(exc.stderr, bytes)
-                else exc.stderr
-            )
-            log_path = self.log_path(run_dir, item.id)
-            log_path.write_text((stdout or "") + (stderr or ""), encoding="utf-8")
-            return VerificationResult(
-                check_id=item.id,
-                status=VerificationStatus.FAIL,
-                verifier_id=self.verifier_id,
-                failure_category=FailureCategory.ACCEPTANCE,
-                detail=f"timeout_seconds={self.timeout_seconds}",
-            )
+            try:
+                stdout, stderr = process.communicate(timeout=self.timeout_seconds)
+            except subprocess.TimeoutExpired:
+                _terminate_process_tree(process)
+                stdout, stderr = process.communicate()
+                log_path = self.log_path(run_dir, item.id)
+                log_path.write_text((stdout or "") + (stderr or ""), encoding="utf-8")
+                return VerificationResult(
+                    check_id=item.id,
+                    status=VerificationStatus.FAIL,
+                    verifier_id=self.verifier_id,
+                    failure_category=FailureCategory.ACCEPTANCE,
+                    detail=f"timeout_seconds={self.timeout_seconds}; process_tree_terminated",
+                )
         except OSError as exc:
             return VerificationResult(
                 check_id=item.id,
@@ -137,13 +172,14 @@ class CommandVerifier(Verifier):
                 failure_category=FailureCategory.ENVIRONMENT,
                 detail=str(exc),
             )
+
         log_path = self.log_path(run_dir, item.id)
-        log_path.write_text(result.stdout + result.stderr, encoding="utf-8")
-        passed = result.returncode == item.expected_exit_code
+        log_path.write_text((stdout or "") + (stderr or ""), encoding="utf-8")
+        passed = process.returncode == item.expected_exit_code
         return VerificationResult(
             check_id=item.id,
             status=VerificationStatus.PASS if passed else VerificationStatus.FAIL,
             verifier_id=self.verifier_id,
             failure_category=None if passed else FailureCategory.ACCEPTANCE,
-            detail=f"exit_code={result.returncode}; expected={item.expected_exit_code}",
+            detail=f"exit_code={process.returncode}; expected={item.expected_exit_code}",
         )

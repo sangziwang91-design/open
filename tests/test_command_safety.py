@@ -29,7 +29,7 @@ def test_shell_pipeline_is_explicitly_permission_gated(tmp_path: Path) -> None:
 
 
 def test_command_timeout_is_bounded_and_recorded(tmp_path: Path) -> None:
-    command = f'{shlex.quote(sys.executable)} -c "import time; time.sleep(5)"'
+    command = shlex.join([sys.executable, "-c", "import time; time.sleep(5)"])
     started = time.monotonic()
     result = run(command, tmp_path)
     elapsed = time.monotonic() - started
@@ -38,6 +38,25 @@ def test_command_timeout_is_bounded_and_recorded(tmp_path: Path) -> None:
     assert result.failure_category == FailureCategory.ACCEPTANCE
     assert "timeout_seconds=1" in result.detail
     assert (tmp_path / "verify-A1.log").exists()
+
+
+def test_timeout_kills_descendant_processes(tmp_path: Path) -> None:
+    marker = tmp_path / "child-survived.txt"
+    child_code = (
+        "import time; time.sleep(2); "
+        f"open({str(marker)!r}, 'w', encoding='utf-8').write('survived')"
+    )
+    parent_code = (
+        "import subprocess,sys,time; "
+        f"subprocess.Popen([sys.executable, '-c', {child_code!r}]); "
+        "time.sleep(10)"
+    )
+    command = shlex.join([sys.executable, "-c", parent_code])
+    result = run(command, tmp_path)
+    assert result.status == VerificationStatus.FAIL
+    assert "process_tree_terminated" in result.detail
+    time.sleep(2.2)
+    assert not marker.exists()
 
 
 def test_invalid_command_quoting_is_input_failure(tmp_path: Path) -> None:

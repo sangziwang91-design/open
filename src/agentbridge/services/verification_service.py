@@ -4,6 +4,7 @@ from uuid import uuid4
 from agentbridge.domain.enums import (
     ArtifactType,
     ClaimLevel,
+    FailureCategory,
     TaskState,
     VerificationStatus,
 )
@@ -26,7 +27,6 @@ class VerificationService:
         self.database = database
         self.runs_dir = Path(runs_dir)
         self.verifiers: dict[str, Verifier] = {
-            "command": CommandVerifier(),
             "gitdiff": GitDiffVerifier(),
             "fileexists": FileExistsVerifier(),
         }
@@ -34,77 +34,111 @@ class VerificationService:
     def verify(
         self, runtime: TaskRuntime, envelope: TaskEnvelope
     ) -> tuple[bool, list[VerificationResult], ClaimReport]:
+        run_dir = self.runs_dir / runtime.run_id
+        run_dir.mkdir(parents=True, exist_ok=True)
         verification_dir = (
-            self.runs_dir
-            / runtime.run_id
-            / "verifications"
-            / f"verification-{uuid4().hex.upper()}"
+            run_dir / "verifications" / f"verification-{uuid4().hex.upper()}"
         )
         command_verifier = CommandVerifier(
             timeout_seconds=envelope.budget.timeout_seconds,
             evidence_dir=verification_dir,
         )
-        self.verifiers["command"] = command_verifier
-        run_dir = self.runs_dir / runtime.run_id
-        run_dir.mkdir(parents=True, exist_ok=True)
-        workspace = Path(envelope.target.workspace).resolve()
+        verifiers = {**self.verifiers, "command": command_verifier}
+
+        # Claim the verification phase in a short transaction. External test
+        # processes must never run while a SQLite write transaction is open.
         with UnitOfWork(self.database) as uow:
             repo = AgentRepository(uow.connection)
-            manager = StateManager(repo)
-            manager.transition(
-                runtime, TaskState.VERIFYING, "VerificationStarted", "checks_dispatched"
+            persisted = repo.get_runtime_by_run(runtime.run_id)
+            if persisted.state != TaskState.WAITING_VERIFICATION:
+                raise ValueError(
+                    "Verification requires WAITING_VERIFICATION, "
+                    f"found {persisted.state.value}"
+                )
+            StateManager(repo).transition(
+                persisted,
+                TaskState.VERIFYING,
+                "VerificationStarted",
+                "checks_dispatched",
             )
             artifacts = repo.list_artifacts(runtime.run_id)
-            results: list[VerificationResult] = []
-            for item in envelope.acceptance:
-                verifier = self.verifiers.get(item.type)
-                if verifier is None:
-                    results.append(
-                        VerificationResult(
-                            check_id=item.id,
-                            status=VerificationStatus.UNKNOWN,
-                            verifier_id="unsupported",
-                            detail=f"No verifier for acceptance type {item.type}",
-                        )
+        self._sync_runtime(runtime, persisted)
+
+        workspace = Path(envelope.target.workspace).resolve()
+        results: list[VerificationResult] = []
+        new_artifacts = []
+        for item in envelope.acceptance:
+            verifier = verifiers.get(item.type)
+            if verifier is None:
+                results.append(
+                    VerificationResult(
+                        check_id=item.id,
+                        status=VerificationStatus.UNKNOWN,
+                        verifier_id="unsupported",
+                        failure_category=FailureCategory.INPUT,
+                        detail=f"No verifier for acceptance type {item.type}",
                     )
-                    continue
+                )
+                continue
+            try:
                 result = verifier.check(
                     item, artifacts, run_dir, workspace, envelope.permissions
                 )
-                if item.type == "command":
-                    log_path = command_verifier.log_path(run_dir, item.id)
-                    if log_path.exists():
-                        evidence = artifact_for(
-                            runtime.task_id,
-                            runtime.run_id,
-                            log_path,
-                            ArtifactType.LOG,
-                            result.verifier_id,
-                            run_dir,
-                        )
-                        repo.save_artifacts([evidence])
-                        result = result.model_copy(
-                            update={"artifact_id": evidence.artifact_id}
-                        )
-                results.append(result)
+            except Exception as exc:  # noqa: BLE001 - verifier boundary is fail-closed
+                result = VerificationResult(
+                    check_id=item.id,
+                    status=VerificationStatus.UNKNOWN,
+                    verifier_id=verifier.verifier_id,
+                    failure_category=FailureCategory.TOOL,
+                    detail=f"{type(exc).__name__}: {str(exc)[:500]}",
+                )
+            if item.type == "command":
+                log_path = command_verifier.log_path(run_dir, item.id)
+                if log_path.exists():
+                    evidence = artifact_for(
+                        runtime.task_id,
+                        runtime.run_id,
+                        log_path,
+                        ArtifactType.LOG,
+                        result.verifier_id,
+                        run_dir,
+                    )
+                    new_artifacts.append(evidence)
+                    artifacts.append(evidence)
+                    result = result.model_copy(
+                        update={"artifact_id": evidence.artifact_id}
+                    )
+            results.append(result)
+
+        passed = bool(results) and all(
+            result.status == VerificationStatus.PASS for result in results
+        )
+        report = ClaimReport(
+            allowed_claims=["All declared acceptance checks passed"] if passed else [],
+            forbidden_claims=[
+                "The implementation is universally correct",
+                "No undiscovered defects exist",
+                "External effectiveness has been established",
+            ],
+            max_claim_level=ClaimLevel.EXECUTED if passed else ClaimLevel.GENERATED,
+        )
+
+        # Persist results and the terminal transition only after all external
+        # commands have exited. Re-read the row to reject stale concurrent work.
+        with UnitOfWork(self.database) as uow:
+            repo = AgentRepository(uow.connection)
+            persisted = repo.get_runtime_by_run(runtime.run_id)
+            if persisted.state != TaskState.VERIFYING:
+                raise ValueError(
+                    "Verification state changed while checks were running: "
+                    f"{persisted.state.value}"
+                )
+            repo.save_artifacts(new_artifacts)
             repo.save_verification_results(runtime.run_id, results)
-            passed = bool(results) and all(
-                r.status == VerificationStatus.PASS for r in results
-            )
-            report = ClaimReport(
-                allowed_claims=["All declared acceptance checks passed"]
-                if passed
-                else [],
-                forbidden_claims=[
-                    "The implementation is universally correct",
-                    "No undiscovered defects exist",
-                    "External effectiveness has been established",
-                ],
-                max_claim_level=ClaimLevel.EXECUTED if passed else ClaimLevel.GENERATED,
-            )
+            manager = StateManager(repo)
             if passed:
                 manager.transition(
-                    runtime,
+                    persisted,
                     TaskState.COMPLETED,
                     "VerificationPassed",
                     "all_acceptance_checks_passed",
@@ -112,19 +146,28 @@ class VerificationService:
                 )
             else:
                 manager.transition(
-                    runtime,
+                    persisted,
                     TaskState.ACCEPTANCE_FAILED,
                     "VerificationFailed",
                     "one_or_more_checks_failed",
                     extra={
                         "failed_checks": [
-                            r.check_id
-                            for r in results
-                            if r.status != VerificationStatus.PASS
+                            result.check_id
+                            for result in results
+                            if result.status != VerificationStatus.PASS
                         ]
                     },
                 )
                 manager.transition(
-                    runtime, TaskState.REPAIR_READY, "RepairReady", "acceptance_failure"
+                    persisted,
+                    TaskState.REPAIR_READY,
+                    "RepairReady",
+                    "acceptance_failure",
                 )
-            return passed, results, report
+        self._sync_runtime(runtime, persisted)
+        return passed, results, report
+
+    @staticmethod
+    def _sync_runtime(target: TaskRuntime, source: TaskRuntime) -> None:
+        for field in TaskRuntime.model_fields:
+            setattr(target, field, getattr(source, field))
