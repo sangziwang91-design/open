@@ -15,6 +15,34 @@ from agentbridge.verification.base import Verifier
 SHELL_MARKERS = ("|", "&&", "||", ">", "<", ";", "\n")
 
 
+def _requires_shell(command: str, *, windows: bool) -> bool:
+    """Detect shell operators only when they are outside quoted arguments."""
+    quote: str | None = None
+    index = 0
+    while index < len(command):
+        char = command[index]
+        if quote is not None:
+            if not windows and char == "\\" and quote == '"' and index + 1 < len(command):
+                index += 2
+                continue
+            if char == quote:
+                quote = None
+        elif char in ('"', "'") and (not windows or char == '"'):
+            quote = char
+        elif char == "\\" and not windows and index + 1 < len(command):
+            index += 2
+            continue
+        elif char == "^" and windows and index + 1 < len(command):
+            index += 2
+            continue
+        elif char in "|><;\n":
+            return True
+        elif command.startswith("&&", index) or command.startswith("||", index):
+            return True
+        index += 1
+    return False
+
+
 def split_verification_argv(text: str, *, windows: bool) -> list[str]:
     """Split a trusted acceptance command without leaving quote marks in argv."""
     args = shlex.split(text, posix=not windows)
@@ -99,7 +127,7 @@ class CommandVerifier(Verifier):
                 failure_category=FailureCategory.INPUT,
                 detail="Command acceptance is missing a command",
             )
-        use_shell = any(marker in item.command for marker in SHELL_MARKERS)
+        use_shell = _requires_shell(item.command, windows=os.name == "nt")
         if use_shell and permissions.shell.mode != PermissionMode.ALLOW:
             return VerificationResult(
                 check_id=item.id,
