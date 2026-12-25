@@ -1,5 +1,5 @@
-from threading import Event, Thread
 from pathlib import Path
+from threading import Event, Thread
 
 from agentbridge.domain.enums import TaskState
 from agentbridge.executors.fake import FakeExecutor
@@ -33,7 +33,7 @@ def test_verification_command_does_not_hold_sqlite_write_lock(
     def verify() -> None:
         try:
             VerificationService(database, tmp_path / "runs").verify(runtime, task)
-        except BaseException as exc:  # captured for assertion in the test thread
+        except Exception as exc:  # captured for assertion in the test thread
             errors.append(exc)
 
     worker = Thread(target=verify)
