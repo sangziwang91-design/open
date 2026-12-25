@@ -72,8 +72,9 @@ def read_wls_task(root: Path, message_id: str) -> dict[str, Any]:
 
 
 def _atomic_write_text(target: Path, content: str) -> None:
-    """Atomically write UTF-8 text without a predictable temporary filename."""
+    """Atomically create UTF-8 text without replacing an existing message."""
     target.parent.mkdir(parents=True, exist_ok=True)
+    encoded = content.encode("utf-8")
     descriptor, temporary_name = tempfile.mkstemp(
         prefix=f".{target.name}.",
         suffix=".tmp",
@@ -81,11 +82,17 @@ def _atomic_write_text(target: Path, content: str) -> None:
     )
     temporary = Path(temporary_name)
     try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            handle.write(content)
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(encoded)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temporary, target)
+        try:
+            os.link(temporary, target)
+        except FileExistsError:
+            if target.is_symlink():
+                raise FileExistsError(f"mailbox target is a symlink: {target.name}")
+            if target.read_bytes() != encoded:
+                raise FileExistsError(f"mailbox target collision: {target.name}")
     finally:
         temporary.unlink(missing_ok=True)
 
