@@ -34,6 +34,14 @@ def test_shell_pipeline_is_explicitly_permission_gated(tmp_path: Path) -> None:
     assert denied.failure_category == FailureCategory.PERMISSION
 
 
+def test_quoted_shell_operators_do_not_require_shell_permission(
+    tmp_path: Path,
+) -> None:
+    command = f'\"{sys.executable}\" -c \"from pathlib import Path; print(\'ok\')\"'
+    result = run(command, tmp_path, shell=PermissionMode.DENY)
+    assert result.status == VerificationStatus.PASS
+
+
 def test_command_timeout_is_bounded_and_recorded(tmp_path: Path) -> None:
     script = tmp_path / "sleep.py"
     script.write_text("import time; time.sleep(5)\n", encoding="utf-8")
