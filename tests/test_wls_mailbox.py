@@ -1,8 +1,10 @@
 """WLS -> AgentBridge -> verified WLS result contract regression."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
+from threading import Barrier
 
 import pytest
 from typer.testing import CliRunner
@@ -438,3 +440,32 @@ def test_atomic_mailbox_writer_does_not_follow_predictable_temp_symlink(
     assert outside.read_text(encoding="utf-8") == "untouched"
     assert target.read_text(encoding="utf-8") == "safe payload"
     assert predictable_stage.is_symlink()
+
+
+
+def test_concurrent_agentbridge_mailbox_writers_never_overwrite(
+    tmp_path: Path,
+) -> None:
+    from agentbridge.wls_mailbox import _atomic_write_text
+
+    target = tmp_path / "result.json"
+    barrier = Barrier(2)
+
+    def write(value: str) -> str:
+        barrier.wait()
+        try:
+            _atomic_write_text(target, value)
+            return "written"
+        except FileExistsError:
+            return "collision"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(write, ('{"status":"SUCCEEDED"}', '{"status":"FAILED"}')))
+
+    assert sorted(outcomes) == ["collision", "written"]
+    assert target.read_text(encoding="utf-8") in {
+        '{"status":"SUCCEEDED"}',
+        '{"status":"FAILED"}',
+    }
+    # An exact transport retry remains idempotent.
+    _atomic_write_text(target, target.read_text(encoding="utf-8"))
