@@ -59,8 +59,13 @@ def split_verification_argv(text: str, *, windows: bool) -> list[str]:
 def _terminate_process_tree(process: subprocess.Popen[str]) -> None:
     """Terminate the verifier and descendants started in its private process group."""
     if os.name == "posix":
+        killpg = getattr(os, "killpg", None)
+        if killpg is None:
+            process.kill()
+            process.wait()
+            return
         try:
-            os.killpg(process.pid, signal.SIGTERM)
+            killpg(process.pid, signal.SIGTERM)
         except ProcessLookupError:
             return
         try:
@@ -70,7 +75,7 @@ def _terminate_process_tree(process: subprocess.Popen[str]) -> None:
         # The parent may exit on SIGTERM while a child ignores it. Escalate
         # against the whole original process group, not only the parent PID.
         try:
-            os.killpg(process.pid, signal.SIGKILL)
+            killpg(process.pid, getattr(signal, "SIGKILL", signal.SIGTERM))
         except ProcessLookupError:
             pass
         if process.poll() is None:
