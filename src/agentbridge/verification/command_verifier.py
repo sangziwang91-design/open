@@ -52,7 +52,7 @@ def _terminate_process_tree(process: subprocess.Popen[str]) -> None:
     taskkill = shutil.which("taskkill")
     if taskkill is not None:
         try:
-            subprocess.run(
+            subprocess.run(  # nosec B603 - fixed OS process-tree cleanup command
                 [taskkill, "/PID", str(process.pid), "/T", "/F"],
                 capture_output=True,
                 text=True,
