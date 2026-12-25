@@ -25,7 +25,7 @@ def run(command: str, workspace: Path, *, shell: PermissionMode = PermissionMode
 
 def test_shell_pipeline_is_explicitly_permission_gated(tmp_path: Path) -> None:
     if os.name == "nt":
-        command = f'\"{sys.executable}\" -c \"print(\'ok\')\" | findstr ok'
+        command = "echo ok | findstr ok"
     else:
         command = f"{shlex.quote(sys.executable)} -c \"print('ok')\" | grep ok"
     assert run(command, tmp_path).status == VerificationStatus.PASS
