@@ -292,7 +292,11 @@ class OpenCodeExecutor(Executor):
         if self.process is not None and self.poll():
             try:
                 if os.name == "posix":
-                    os.killpg(self.process.pid, signal.SIGKILL)
+                    killpg = getattr(os, "killpg", None)
+                    if killpg is not None:
+                        killpg(self.process.pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+                    else:
+                        self.process.kill()
                 else:
                     taskkill = shutil.which("taskkill")
                     if taskkill is not None:
