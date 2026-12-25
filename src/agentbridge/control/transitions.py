@@ -38,6 +38,7 @@ ALLOWED_TRANSITIONS: dict[TaskState, set[TaskState]] = {
         TaskState.COMPLETED,
         TaskState.ACCEPTANCE_FAILED,
         TaskState.PAUSED,
+        TaskState.WAITING_VERIFICATION,
     },
     TaskState.ACCEPTANCE_FAILED: {TaskState.REPAIR_READY, TaskState.WAITING_HUMAN},
     TaskState.REPAIR_READY: {

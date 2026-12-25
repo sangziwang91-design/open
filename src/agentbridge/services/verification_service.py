@@ -1,3 +1,4 @@
+from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
@@ -11,6 +12,7 @@ from agentbridge.domain.enums import (
 from agentbridge.domain.runtime import TaskRuntime
 from agentbridge.domain.task import TaskEnvelope
 from agentbridge.domain.verification import ClaimReport, VerificationResult
+from agentbridge.errors import VerificationAlreadyClaimedError
 from agentbridge.interpreters.artifact_collector import artifact_for
 from agentbridge.persistence.database import Database
 from agentbridge.persistence.repository import AgentRepository
@@ -47,20 +49,40 @@ class VerificationService:
 
         # Claim the verification phase in a short transaction. External test
         # processes must never run while a SQLite write transaction is open.
+        lease_seconds = max(60, envelope.budget.timeout_seconds + 60)
         with UnitOfWork(self.database, immediate=True) as uow:
             repo = AgentRepository(uow.connection)
             persisted = repo.get_runtime_by_run(runtime.run_id)
+            manager = StateManager(repo)
+            if persisted.state == TaskState.VERIFYING:
+                updated_at = persisted.updated_at
+                if updated_at.tzinfo is None:
+                    updated_at = updated_at.replace(tzinfo=UTC)
+                age_seconds = (datetime.now(UTC) - updated_at).total_seconds()
+                if age_seconds <= lease_seconds:
+                    raise VerificationAlreadyClaimedError(
+                        "A live verification claim already owns this run"
+                    )
+                manager.transition(
+                    persisted,
+                    TaskState.WAITING_VERIFICATION,
+                    "VerificationLeaseExpired",
+                    "stale_verification_claim_reclaimed",
+                    extra={"age_seconds": round(age_seconds, 2)},
+                )
             if persisted.state != TaskState.WAITING_VERIFICATION:
                 raise ValueError(
                     "Verification requires WAITING_VERIFICATION, "
                     f"found {persisted.state.value}"
                 )
-            StateManager(repo).transition(
+            claim_event = manager.transition(
                 persisted,
                 TaskState.VERIFYING,
                 "VerificationStarted",
                 "checks_dispatched",
+                extra={"lease_seconds": lease_seconds},
             )
+            verification_claim_id = claim_event.event_id
             artifacts = repo.list_artifacts(runtime.run_id)
         self._sync_runtime(runtime, persisted)
 
@@ -109,6 +131,7 @@ class VerificationService:
                         update={"artifact_id": evidence.artifact_id}
                     )
             results.append(result)
+            self._heartbeat(runtime, verification_claim_id)
 
         passed = bool(results) and all(
             result.status == VerificationStatus.PASS for result in results
@@ -128,10 +151,12 @@ class VerificationService:
         with UnitOfWork(self.database) as uow:
             repo = AgentRepository(uow.connection)
             persisted = repo.get_runtime_by_run(runtime.run_id)
-            if persisted.state != TaskState.VERIFYING:
-                raise ValueError(
-                    "Verification state changed while checks were running: "
-                    f"{persisted.state.value}"
+            if (
+                persisted.state != TaskState.VERIFYING
+                or persisted.latest_event_id != verification_claim_id
+            ):
+                raise VerificationAlreadyClaimedError(
+                    "Verification claim was superseded before results could be committed"
                 )
             repo.save_artifacts(new_artifacts)
             repo.save_verification_results(runtime.run_id, results)
@@ -166,6 +191,21 @@ class VerificationService:
                 )
         self._sync_runtime(runtime, persisted)
         return passed, results, report
+
+    def _heartbeat(self, runtime: TaskRuntime, claim_id: str) -> None:
+        with UnitOfWork(self.database, immediate=True) as uow:
+            repo = AgentRepository(uow.connection)
+            persisted = repo.get_runtime_by_run(runtime.run_id)
+            if (
+                persisted.state != TaskState.VERIFYING
+                or persisted.latest_event_id != claim_id
+            ):
+                raise VerificationAlreadyClaimedError(
+                    "Verification claim was superseded while checks were running"
+                )
+            persisted.updated_at = datetime.now(UTC)
+            repo.update_runtime(persisted)
+        self._sync_runtime(runtime, persisted)
 
     @staticmethod
     def _sync_runtime(target: TaskRuntime, source: TaskRuntime) -> None:

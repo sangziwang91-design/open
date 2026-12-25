@@ -25,3 +25,8 @@ class ConcurrentUpdateError(AgentBridgeError):
 
 class ExecutionAlreadyClaimedError(AgentBridgeError):
     """Raised when another process already owns the task execution phase."""
+
+
+
+class VerificationAlreadyClaimedError(AgentBridgeError):
+    """Raised when another process owns a live verification attempt."""
