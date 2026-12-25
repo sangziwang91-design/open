@@ -2,6 +2,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
 
+import pytest
+
 from agentbridge.domain.enums import TaskState
 from agentbridge.errors import VerificationAlreadyClaimedError
 from agentbridge.executors.fake import FakeExecutor
