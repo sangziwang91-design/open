@@ -1,5 +1,6 @@
 from pathlib import Path
-from threading import Event, Thread
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
 from agentbridge.domain.enums import TaskState
 from agentbridge.executors.fake import FakeExecutor
@@ -19,7 +20,6 @@ def test_verification_command_does_not_hold_sqlite_write_lock(
 
     entered = Event()
     release = Event()
-    errors: list[BaseException] = []
     original_check = CommandVerifier.check
 
     def blocked_check(self, item, artifacts, run_dir, workspace, permissions):
@@ -30,27 +30,23 @@ def test_verification_command_does_not_hold_sqlite_write_lock(
 
     monkeypatch.setattr(CommandVerifier, "check", blocked_check)
 
-    def verify() -> None:
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(
+            VerificationService(database, tmp_path / "runs").verify,
+            runtime,
+            task,
+        )
         try:
-            VerificationService(database, tmp_path / "runs").verify(runtime, task)
-        except Exception as exc:  # captured for assertion in the test thread
-            errors.append(exc)
-
-    worker = Thread(target=verify)
-    worker.start()
-    try:
-        assert entered.wait(timeout=5)
-        connection = database.connect()
-        try:
-            connection.execute("PRAGMA busy_timeout = 100")
-            connection.execute("BEGIN IMMEDIATE")
-            connection.rollback()
+            assert entered.wait(timeout=5)
+            connection = database.connect()
+            try:
+                connection.execute("PRAGMA busy_timeout = 100")
+                connection.execute("BEGIN IMMEDIATE")
+                connection.rollback()
+            finally:
+                connection.close()
         finally:
-            connection.close()
-    finally:
-        release.set()
-        worker.join(timeout=10)
+            release.set()
+        future.result(timeout=10)
 
-    assert not worker.is_alive()
-    assert not errors
     assert runtime.state == TaskState.COMPLETED
