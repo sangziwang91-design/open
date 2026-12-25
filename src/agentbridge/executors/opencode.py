@@ -297,7 +297,7 @@ class OpenCodeExecutor(Executor):
                     taskkill = shutil.which("taskkill")
                     if taskkill is not None:
                         try:
-                            subprocess.run(
+                            subprocess.run(  # nosec B603 - fixed OS process-tree cleanup command
                                 [taskkill, "/PID", str(self.process.pid), "/T", "/F"],
                                 capture_output=True,
                                 text=True,
