@@ -67,6 +67,15 @@ print('{{"type":"text","text":"shim completed"}}')
 
 
 def make_shim(tmp_path: Path) -> Path:
+    if os.name == "nt":
+        script = tmp_path / "opencode-shim.py"
+        script.write_text(SHIM, encoding="utf-8")
+        launcher = tmp_path / "opencode-shim.cmd"
+        launcher.write_text(
+            f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n',
+            encoding="utf-8",
+        )
+        return launcher
     path = tmp_path / "opencode-shim"
     path.write_text(SHIM, encoding="utf-8")
     path.chmod(0o755)
