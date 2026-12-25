@@ -12,9 +12,6 @@ from agentbridge.domain.task import AcceptanceItem, Permissions
 from agentbridge.domain.verification import VerificationResult
 from agentbridge.verification.base import Verifier
 
-SHELL_MARKERS = ("|", "&&", "||", ">", "<", ";", "\n")
-
-
 def _requires_shell(command: str, *, windows: bool) -> bool:
     """Detect shell operators only when they are outside quoted arguments."""
     quote: str | None = None
