@@ -1,7 +1,6 @@
 import hashlib
+import json
 import shutil
-
-# Subprocess use is limited to fixed git evidence commands.
 import subprocess  # nosec B404
 from pathlib import Path
 
@@ -58,7 +57,6 @@ def _run_git(workspace: Path, args: list[str]) -> tuple[int, str, str]:
     git = shutil.which("git")
     if git is None:
         return 127, "", "git executable was not found on PATH"
-    # The git path is resolved and every caller supplies internal fixed arguments.
     result = subprocess.run(  # nosec B603
         [git, "-C", str(workspace), *args],
         capture_output=True,
@@ -99,6 +97,47 @@ def capture_baseline(
     ]
 
 
+def _untracked_manifest(workspace: Path) -> list[dict[str, object]]:
+    code, stdout, _ = _run_git(
+        workspace, ["ls-files", "--others", "--exclude-standard", "-z"]
+    )
+    if code != 0:
+        return []
+    root = workspace.resolve()
+    entries: list[dict[str, object]] = []
+    for relative in sorted(item for item in stdout.split("\0") if item):
+        candidate = workspace / relative
+        if candidate.is_symlink():
+            entries.append(
+                {
+                    "path": relative,
+                    "kind": "symlink",
+                    "target": candidate.readlink().as_posix(),
+                }
+            )
+            continue
+        try:
+            resolved = candidate.resolve(strict=True)
+        except OSError:
+            entries.append({"path": relative, "kind": "unreadable"})
+            continue
+        if not resolved.is_relative_to(root):
+            entries.append({"path": relative, "kind": "outside_workspace"})
+            continue
+        if resolved.is_file():
+            entries.append(
+                {
+                    "path": relative,
+                    "kind": "file",
+                    "size_bytes": resolved.stat().st_size,
+                    "sha256": hash_file(resolved),
+                }
+            )
+        else:
+            entries.append({"path": relative, "kind": "non_file"})
+    return entries
+
+
 def collect_execution_artifacts(
     task_id: str,
     run_id: str,
@@ -131,7 +170,9 @@ def collect_execution_artifacts(
     if workspace != Path(expected_workspace).resolve():
         raise ValueError("Executor reported a different workspace")
     diff_path = run_dir / "git.diff"
-    code, stdout, stderr = _run_git(workspace, ["diff", "--binary", "--no-ext-diff"])
+    code, stdout, stderr = _run_git(
+        workspace, ["diff", "HEAD", "--binary", "--no-ext-diff", "--no-textconv"]
+    )
     if code == 0:
         diff_path.write_text(stdout, encoding="utf-8")
     else:
@@ -142,6 +183,28 @@ def collect_execution_artifacts(
             run_id,
             diff_path,
             ArtifactType.DIFF,
+            "collector",
+            run_dir,
+        )
+    )
+
+    untracked_path = run_dir / "git-untracked.json"
+    untracked_path.write_text(
+        json.dumps(
+            _untracked_manifest(workspace),
+            ensure_ascii=False,
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    artifacts.append(
+        artifact_for(
+            task_id,
+            run_id,
+            untracked_path,
+            ArtifactType.FILE,
             "collector",
             run_dir,
         )

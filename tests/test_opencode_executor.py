@@ -1,4 +1,6 @@
 import json
+import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -65,6 +67,15 @@ print('{{"type":"text","text":"shim completed"}}')
 
 
 def make_shim(tmp_path: Path) -> Path:
+    if os.name == "nt":
+        script = tmp_path / "opencode-shim.py"
+        script.write_text(SHIM, encoding="utf-8")
+        launcher = tmp_path / "opencode-shim.cmd"
+        launcher.write_text(
+            f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n',
+            encoding="utf-8",
+        )
+        return launcher
     path = tmp_path / "opencode-shim"
     path.write_text(SHIM, encoding="utf-8")
     path.chmod(0o755)
@@ -232,6 +243,7 @@ def test_timeout_kills_subprocess_group_and_persists_attempt(
         ArtifactType.STDOUT,
         ArtifactType.STDERR,
         ArtifactType.DIFF,
+        ArtifactType.FILE,
     }
 
     if Path("/proc").is_dir() and child_path.exists():
@@ -243,3 +255,37 @@ def test_timeout_kills_subprocess_group_and_persists_attempt(
             time.sleep(0.05)
         else:
             pytest.fail("OpenCode child process remained active after timeout")
+
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows process-tree assertion")
+def test_timeout_kills_windows_opencode_process_tree(
+    monkeypatch, database, tmp_path: Path
+) -> None:
+    shim = make_shim(tmp_path)
+    child_path = tmp_path / "windows-child.pid"
+    monkeypatch.setenv("OPENCODE_SHIM_MODE", "sleep")
+    monkeypatch.setenv("OPENCODE_SHIM_CHILD", str(child_path))
+    task, runtime = prepared(database)
+    authorize_opencode(task, tmp_path)
+    task.budget.timeout_seconds = 1
+
+    ok = ExecutionService(database, tmp_path / "runs").run(
+        runtime, task, OpenCodeExecutor(str(shim))
+    )
+    assert not ok
+    assert child_path.is_file()
+    child_pid = int(child_path.read_text(encoding="utf-8"))
+
+    for _ in range(40):
+        listing = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {child_pid}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if str(child_pid) not in listing.stdout:
+            break
+        time.sleep(0.05)
+    else:
+        pytest.fail("OpenCode child process remained active after Windows timeout")

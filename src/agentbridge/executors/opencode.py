@@ -292,9 +292,29 @@ class OpenCodeExecutor(Executor):
         if self.process is not None and self.poll():
             try:
                 if os.name == "posix":
-                    os.killpg(self.process.pid, signal.SIGKILL)
+                    killpg = getattr(os, "killpg", None)
+                    if killpg is not None:
+                        killpg(
+                            self.process.pid,
+                            getattr(signal, "SIGKILL", signal.SIGTERM),
+                        )
+                    else:
+                        self.process.kill()
                 else:
-                    self.process.kill()
+                    taskkill = shutil.which("taskkill")
+                    if taskkill is not None:
+                        try:
+                            subprocess.run(  # nosec B603 - fixed OS process-tree cleanup command
+                                [taskkill, "/PID", str(self.process.pid), "/T", "/F"],
+                                capture_output=True,
+                                text=True,
+                                check=False,
+                                timeout=5,
+                            )
+                        except (OSError, subprocess.TimeoutExpired):
+                            pass
+                    if self.process.poll() is None:
+                        self.process.kill()
             except ProcessLookupError:
                 pass
             try:
