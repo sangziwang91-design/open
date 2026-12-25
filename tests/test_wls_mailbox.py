@@ -469,3 +469,22 @@ def test_concurrent_agentbridge_mailbox_writers_never_overwrite(
     }
     # An exact transport retry remains idempotent.
     _atomic_write_text(target, target.read_text(encoding="utf-8"))
+
+
+
+def test_atomic_mailbox_writer_rejects_symlink_target_without_following_it(
+    tmp_path: Path,
+) -> None:
+    from agentbridge.wls_mailbox import _atomic_write_text
+
+    target = tmp_path / "result.json"
+    outside = tmp_path / "outside.txt"
+    outside.write_text("untouched", encoding="utf-8")
+    try:
+        target.symlink_to(outside)
+    except OSError:
+        pytest.skip("symlinks are unavailable")
+    with pytest.raises(FileExistsError, match="symlink"):
+        _atomic_write_text(target, "replacement")
+    assert outside.read_text(encoding="utf-8") == "untouched"
+    assert target.is_symlink()
