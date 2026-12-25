@@ -33,9 +33,11 @@ def _requires_shell(command: str, *, windows: bool) -> bool:
         ):
             index += 2
             continue
-        elif char in "|><;\n":
-            return True
-        elif command.startswith("&&", index) or command.startswith("||", index):
+        elif (
+            char in "|><;\n"
+            or command.startswith("&&", index)
+            or command.startswith("||", index)
+        ):
             return True
         index += 1
     return False
