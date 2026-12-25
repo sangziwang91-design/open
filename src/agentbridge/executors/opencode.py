@@ -294,7 +294,20 @@ class OpenCodeExecutor(Executor):
                 if os.name == "posix":
                     os.killpg(self.process.pid, signal.SIGKILL)
                 else:
-                    self.process.kill()
+                    taskkill = shutil.which("taskkill")
+                    if taskkill is not None:
+                        try:
+                            subprocess.run(
+                                [taskkill, "/PID", str(self.process.pid), "/T", "/F"],
+                                capture_output=True,
+                                text=True,
+                                check=False,
+                                timeout=5,
+                            )
+                        except (OSError, subprocess.TimeoutExpired):
+                            pass
+                    if self.process.poll() is None:
+                        self.process.kill()
             except ProcessLookupError:
                 pass
             try:
