@@ -171,7 +171,7 @@ def collect_execution_artifacts(
         raise ValueError("Executor reported a different workspace")
     diff_path = run_dir / "git.diff"
     code, stdout, stderr = _run_git(
-        workspace, ["diff", "HEAD", "--binary", "--no-ext-diff"]
+        workspace, ["diff", "HEAD", "--binary", "--no-ext-diff", "--no-textconv"]
     )
     if code == 0:
         diff_path.write_text(stdout, encoding="utf-8")
