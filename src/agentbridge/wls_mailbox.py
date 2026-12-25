@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import re
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -68,6 +69,25 @@ def read_wls_task(root: Path, message_id: str) -> dict[str, Any]:
     if not isinstance(payload.get("title"), str) or not payload["title"].strip():
         raise ValueError("WLS node title is missing")
     return data
+
+
+def _atomic_write_text(target: Path, content: str) -> None:
+    """Atomically write UTF-8 text without a predictable temporary filename."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+        dir=target.parent,
+    )
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def _task_id(wls: dict[str, Any]) -> str:
@@ -169,9 +189,7 @@ def prepare_wls_task(
         if saved != incoming:
             raise FileExistsError("existing task envelope has different content")
     else:
-        stage = out.with_suffix(out.suffix + ".tmp")
-        stage.write_text(encoded, encoding="utf-8")
-        os.replace(stage, out)
+        _atomic_write_text(out, encoded)
     return {"task_id": task.task_id, "task_file": str(out), "wls_message_id": message_id}
 
 
@@ -259,9 +277,7 @@ def reply_to_wls(
         if json.loads(target.read_text(encoding="utf-8")) != reply:
             raise FileExistsError("WLS reply ID collision")
     else:
-        stage = target.with_suffix(".json.tmp")
-        stage.write_text(serialized, encoding="utf-8")
-        os.replace(stage, target)
+        _atomic_write_text(target, serialized)
     return {
         "message_id": reply_id, "in_reply_to": message_id,
         "status": status, "path": str(target), "task_id": task_id,

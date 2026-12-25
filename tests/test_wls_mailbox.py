@@ -419,3 +419,22 @@ def test_reject_symlinked_wls_result_directory(tmp_path, wls_task):
     with pytest.raises(ValueError, match="directory is symlinked"):
         reply_to_wls(mailbox_root=mailbox, message_id=task["message_id"], db_path=db)
     assert list(target.iterdir()) == []
+
+
+def test_atomic_mailbox_writer_does_not_follow_predictable_temp_symlink(
+    tmp_path: Path,
+) -> None:
+    from agentbridge.wls_mailbox import _atomic_write_text
+
+    target = tmp_path / "task.json"
+    outside = tmp_path / "outside.txt"
+    outside.write_text("untouched", encoding="utf-8")
+    predictable_stage = target.with_suffix(target.suffix + ".tmp")
+    try:
+        predictable_stage.symlink_to(outside)
+    except OSError:
+        pytest.skip("symlinks are unavailable")
+    _atomic_write_text(target, "safe payload")
+    assert outside.read_text(encoding="utf-8") == "untouched"
+    assert target.read_text(encoding="utf-8") == "safe payload"
+    assert predictable_stage.is_symlink()
