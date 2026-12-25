@@ -6,8 +6,9 @@ from .database import Database
 
 
 class UnitOfWork:
-    def __init__(self, database: Database) -> None:
+    def __init__(self, database: Database, *, immediate: bool = False) -> None:
         self.database = database
+        self.immediate = immediate
         self.conn: sqlite3.Connection | None = None
 
     @property
@@ -18,7 +19,7 @@ class UnitOfWork:
 
     def __enter__(self) -> Self:
         self.conn = self.database.connect()
-        self.conn.execute("BEGIN")
+        self.conn.execute("BEGIN IMMEDIATE" if self.immediate else "BEGIN")
         return self
 
     def __exit__(

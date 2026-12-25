@@ -47,7 +47,7 @@ class VerificationService:
 
         # Claim the verification phase in a short transaction. External test
         # processes must never run while a SQLite write transaction is open.
-        with UnitOfWork(self.database) as uow:
+        with UnitOfWork(self.database, immediate=True) as uow:
             repo = AgentRepository(uow.connection)
             persisted = repo.get_runtime_by_run(runtime.run_id)
             if persisted.state != TaskState.WAITING_VERIFICATION:

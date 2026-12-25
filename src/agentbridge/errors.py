@@ -20,3 +20,8 @@ class TaskNotFoundError(AgentBridgeError):
 
 class ConcurrentUpdateError(AgentBridgeError):
     """Raised when a stale runtime tries to overwrite a newer revision."""
+
+
+
+class ExecutionAlreadyClaimedError(AgentBridgeError):
+    """Raised when another process already owns the task execution phase."""

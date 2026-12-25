@@ -8,6 +8,7 @@ from agentbridge.domain.enums import AttemptStatus, PermissionMode, TaskState
 from agentbridge.domain.execution_attempt import ExecutionAttempt
 from agentbridge.domain.runtime import TaskRuntime
 from agentbridge.domain.task import TaskEnvelope
+from agentbridge.errors import ExecutionAlreadyClaimedError
 from agentbridge.executors.base import Executor
 from agentbridge.interpreters.artifact_collector import (
     capture_baseline,
@@ -38,21 +39,26 @@ class ExecutionService:
         prepared: dict[str, Any]
         repair_attempt = False
         try:
-            with UnitOfWork(self.database) as uow:
+            with UnitOfWork(self.database, immediate=True) as uow:
                 repo = AgentRepository(uow.connection)
                 manager = StateManager(repo)
-                if runtime.state not in {TaskState.READY, TaskState.REPAIR_READY}:
-                    raise ValueError(
-                        f"Execution requires READY or REPAIR_READY, found {runtime.state.value}"
+                # Never trust the caller's cached runtime for a claim. Serialize
+                # claimers, then read the canonical row inside the write lock.
+                persisted = repo.get_runtime_by_run(runtime.run_id)
+                if persisted.state not in {TaskState.READY, TaskState.REPAIR_READY}:
+                    raise ExecutionAlreadyClaimedError(
+                        "Execution claim denied: canonical state is "
+                        f"{persisted.state.value}, not READY or REPAIR_READY"
                     )
                 max_attempts = min(
                     envelope.budget.max_executor_rounds,
                     envelope.budget.max_retries_per_node + 1,
                 )
-                if runtime.attempt_count >= max_attempts:
-                    if runtime.state == TaskState.READY:
+                should_start = True
+                if persisted.attempt_count >= max_attempts:
+                    if persisted.state == TaskState.READY:
                         manager.transition(
-                            runtime,
+                            persisted,
                             TaskState.BASELINING,
                             "BaselineStarted",
                             "pre_execution",
@@ -61,59 +67,64 @@ class ExecutionService:
                     else:
                         target = TaskState.WAITING_HUMAN
                     manager.transition(
-                        runtime,
+                        persisted,
                         target,
                         "BudgetExhausted",
                         "execution_attempt_budget_exhausted",
                         extra={
-                            "attempt_count": runtime.attempt_count,
+                            "attempt_count": persisted.attempt_count,
                             "max_attempts": max_attempts,
                         },
                     )
-                    return False
-                if runtime.state == TaskState.READY:
-                    manager.transition(
-                        runtime,
-                        TaskState.BASELINING,
-                        "BaselineStarted",
-                        "pre_execution",
-                    )
+                    should_start = False
                 else:
-                    repair_attempt = True
-                blocked_permissions = [
-                    category
-                    for category in executor.required_permissions
-                    if envelope.permissions.effective(category) != PermissionMode.ALLOW
-                ]
-                if blocked_permissions:
-                    target = (
-                        TaskState.BLOCKED
-                        if runtime.state == TaskState.BASELINING
-                        else TaskState.WAITING_HUMAN
-                    )
-                    manager.transition(
-                        runtime,
-                        target,
-                        "ExecutionBlocked",
-                        "executor_permissions_not_allowed",
-                        extra={"permissions": blocked_permissions},
-                    )
-                    return False
-                attempt = ExecutionAttempt(
-                    run_id=runtime.run_id,
-                    task_id=runtime.task_id,
-                    executor_id=executor.executor_id,
-                )
-                attempt_dir = (
-                    run_dir
-                    / f"attempt-{runtime.attempt_count + 1:04d}-{attempt.attempt_id}"
-                )
-                runtime.attempt_count += 1
-                runtime.executor_id = executor.executor_id
-                runtime.workspace = envelope.target.workspace
-                repo.update_runtime(runtime)
-                repo.save_attempt(attempt)
+                    if persisted.state == TaskState.READY:
+                        manager.transition(
+                            persisted,
+                            TaskState.BASELINING,
+                            "BaselineStarted",
+                            "pre_execution",
+                        )
+                    else:
+                        repair_attempt = True
+                    blocked_permissions = [
+                        category
+                        for category in executor.required_permissions
+                        if envelope.permissions.effective(category) != PermissionMode.ALLOW
+                    ]
+                    if blocked_permissions:
+                        target = (
+                            TaskState.BLOCKED
+                            if persisted.state == TaskState.BASELINING
+                            else TaskState.WAITING_HUMAN
+                        )
+                        manager.transition(
+                            persisted,
+                            target,
+                            "ExecutionBlocked",
+                            "executor_permissions_not_allowed",
+                            extra={"permissions": blocked_permissions},
+                        )
+                        should_start = False
+                    else:
+                        attempt = ExecutionAttempt(
+                            run_id=persisted.run_id,
+                            task_id=persisted.task_id,
+                            executor_id=executor.executor_id,
+                        )
+                        attempt_dir = (
+                            run_dir
+                            / f"attempt-{persisted.attempt_count + 1:04d}-{attempt.attempt_id}"
+                        )
+                        persisted.attempt_count += 1
+                        persisted.executor_id = executor.executor_id
+                        persisted.workspace = envelope.target.workspace
+                        repo.update_runtime(persisted)
+                        repo.save_attempt(attempt)
 
+            self._sync_runtime(runtime, persisted)
+            if not should_start:
+                return False
             if attempt is None or attempt_dir is None:
                 raise RuntimeError("Execution attempt was not reserved")
             attempt_dir.mkdir(parents=True, exist_ok=False)
@@ -207,6 +218,10 @@ class ExecutionService:
                     "executor_failure",
                 )
                 return False
+        except ExecutionAlreadyClaimedError:
+            # A competing invocation is not an execution failure. In particular,
+            # do not force recovery over the process that already owns the task.
+            raise
         except subprocess.TimeoutExpired:
             cancel_error = self._cancel_if_running(executor)
             artifact_error = self._record_failure_artifacts(
