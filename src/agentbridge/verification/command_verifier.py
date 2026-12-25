@@ -12,6 +12,7 @@ from agentbridge.domain.task import AcceptanceItem, Permissions
 from agentbridge.domain.verification import VerificationResult
 from agentbridge.verification.base import Verifier
 
+
 def _requires_shell(command: str, *, windows: bool) -> bool:
     """Detect shell operators only when they are outside quoted arguments."""
     quote: str | None = None
@@ -26,10 +27,10 @@ def _requires_shell(command: str, *, windows: bool) -> bool:
                 quote = None
         elif char in ('"', "'") and (not windows or char == '"'):
             quote = char
-        elif char == "\\" and not windows and index + 1 < len(command):
-            index += 2
-            continue
-        elif char == "^" and windows and index + 1 < len(command):
+        elif (
+            (char == "\\" and not windows or char == "^" and windows)
+            and index + 1 < len(command)
+        ):
             index += 2
             continue
         elif char in "|><;\n":
