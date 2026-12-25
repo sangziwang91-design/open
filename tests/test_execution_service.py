@@ -99,6 +99,7 @@ def test_prepare_failure_consumes_attempt_budget(database, tmp_path: Path) -> No
     assert {artifact.type for artifact in artifacts} == {
         ArtifactType.BASELINE,
         ArtifactType.DIFF,
+        ArtifactType.FILE,
     }
 
     with UnitOfWork(database) as uow:
@@ -143,4 +144,5 @@ def test_collection_error_finalizes_attempt_and_records_recovery(
         ArtifactType.STDOUT,
         ArtifactType.STDERR,
         ArtifactType.DIFF,
+        ArtifactType.FILE,
     }

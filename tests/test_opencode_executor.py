@@ -232,6 +232,7 @@ def test_timeout_kills_subprocess_group_and_persists_attempt(
         ArtifactType.STDOUT,
         ArtifactType.STDERR,
         ArtifactType.DIFF,
+        ArtifactType.FILE,
     }
 
     if Path("/proc").is_dir() and child_path.exists():
