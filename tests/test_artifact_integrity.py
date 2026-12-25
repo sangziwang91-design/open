@@ -94,9 +94,9 @@ def test_git_evidence_includes_staged_unstaged_and_untracked_files(
     )
     (workspace / "staged.txt").write_text("staged-change\n", encoding="utf-8")
     git("add", "staged.txt")
-    (workspace / "new-untracked.txt").write_text(
-        "untracked-content\n", encoding="utf-8"
-    )
+    untracked_file = workspace / "new-untracked.txt"
+    untracked_file.write_text("untracked-content\n", encoding="utf-8")
+    untracked_bytes = untracked_file.read_bytes()
 
     run_dir = tmp_path / "run"
     run_dir.mkdir()
@@ -114,6 +114,6 @@ def test_git_evidence_includes_staged_unstaged_and_untracked_files(
     untracked = next(item for item in entries if item["path"] == "new-untracked.txt")
     assert untracked["kind"] == "file"
     assert untracked["sha256"] == hashlib.sha256(
-        b"untracked-content\n"
+        untracked_bytes
     ).hexdigest()
-    assert untracked["size_bytes"] == len(b"untracked-content\n")
+    assert untracked["size_bytes"] == len(untracked_bytes)
