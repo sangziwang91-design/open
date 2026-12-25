@@ -294,7 +294,10 @@ class OpenCodeExecutor(Executor):
                 if os.name == "posix":
                     killpg = getattr(os, "killpg", None)
                     if killpg is not None:
-                        killpg(self.process.pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+                        killpg(
+                            self.process.pid,
+                            getattr(signal, "SIGKILL", signal.SIGTERM),
+                        )
                     else:
                         self.process.kill()
                 else:
