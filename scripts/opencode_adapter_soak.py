@@ -1,6 +1,8 @@
 import argparse
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -141,7 +143,35 @@ def reload_task(
         return repo.get_envelope(task_id), repo.get_runtime(task_id)
 
 
+def make_shim(root: Path) -> Path:
+    if os.name == "nt":
+        script = root / "opencode-shim.py"
+        script.write_text(SHIM_SOURCE, encoding="utf-8")
+        launcher = root / "opencode-shim.cmd"
+        launcher.write_text(
+            f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n',
+            encoding="utf-8",
+        )
+        return launcher
+    shim = root / "opencode-shim"
+    shim.write_text(SHIM_SOURCE, encoding="utf-8")
+    shim.chmod(0o755)
+    return shim
+
+
 def process_is_active(pid: int) -> bool:
+    if os.name == "nt":
+        tasklist = shutil.which("tasklist")
+        if tasklist is None:
+            raise RuntimeError("tasklist is required for Windows child-process checks")
+        result = subprocess.run(
+            [tasklist, "/FO", "CSV", "/NH", "/FI", f"PID eq {pid}"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        return f'"{pid}"' in result.stdout
     status_path = Path(f"/proc/{pid}/stat")
     if not status_path.exists():
         return False
@@ -161,9 +191,7 @@ def run_validation(
     workspace = root / "workspace"
     workspace.mkdir()
     markers = root / "markers"
-    shim = root / "opencode-shim"
-    shim.write_text(SHIM_SOURCE, encoding="utf-8")
-    shim.chmod(0o755)
+    shim = make_shim(root)
     database_path = root / "agentbridge.db"
     database = Database(database_path)
     database.initialize()
@@ -256,7 +284,7 @@ def run_validation(
         foreign_key_errors = len(conn.execute("PRAGMA foreign_key_check").fetchall())
 
     active_children = []
-    if Path("/proc").is_dir() and markers.exists():
+    if markers.exists():
         for path in markers.glob("child-*.pid"):
             pid = int(path.read_text(encoding="utf-8"))
             if process_is_active(pid):
